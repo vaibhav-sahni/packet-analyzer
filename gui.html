@@ -1,0 +1,354 @@
+<!doctype html>
+<!--
+  gui.html — the web GUI's page: one self-contained file (markup + CSS + JavaScript), no external libraries.
+
+  How it works: gui.py (the server) exposes the analyzer as a small JSON API. This page asks that API for packets
+  twice a second, draws them in a table, and fetches one packet's details when you click its row.
+  Layout, top to bottom: toolbar (choose a source) / filter bar / packet list / details pane / status bar.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Packet Analyzer</title>
+<style>
+  /* ── colours ──
+     Every colour is a CSS variable ("custom property") defined once here. The dark block below redefines the
+     same names, and the browser picks it automatically when the operating system is in dark mode. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #667085; --line: #d9dde5;
+    --accent: #2563eb; --accent-text: #ffffff; --sel: #bfdbfe; --hover: #eef2f8;
+    --tcp: #eaf2ff; --udp: #e9f8ee; --other: #f4f1fb; --danger: #b42318; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11141a; --panel: #1a1f29; --text: #e6e9ef; --muted: #98a2b3; --line: #2c3342;
+      --accent: #5b8def; --accent-text: #0b1020; --sel: #28437a; --hover: #232a38;
+      --tcp: #17243d; --udp: #15291f; --other: #241f33; --danger: #f97066;
+    }
+  }
+  /* box-sizing: border-box makes width/height include padding and border, which keeps layout arithmetic simple */
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  /* the page is one vertical flex column that fills the window: toolbar, filter bar, main (grows), footer */
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display: flex; flex-direction: column; }
+  button, input, select { font: inherit; color: inherit; }
+  /* toolbar */
+  header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 10px 14px; background: var(--panel);
+           border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  .group { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .group label { color: var(--muted); }
+  input[type=text], select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; min-width: 0; }
+  /* a visible outline when navigating with the keyboard (accessibility) */
+  input[type=text]:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+  button:hover { background: var(--hover); }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button.primary:hover { filter: brightness(1.08); }
+  button:disabled { opacity: .5; cursor: default; }
+  /* filter bar: the input stretches to fill the row; the "bad" class (added by the script) turns its border red */
+  #filterbar { display: flex; gap: 8px; align-items: center; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  #filter { flex: 1; font-family: var(--mono); }
+  #filter.bad { border-color: var(--danger); }
+  #filtermsg { color: var(--danger); min-width: 0; }
+  #filterhint { color: var(--muted); }
+  /* main = packet list (top, 55%) + details (bottom, 45%); min-height:0 lets flex children scroll instead of overflowing */
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #tablewrap { flex: 1 1 55%; min-height: 120px; overflow: auto; background: var(--panel); border-bottom: 1px solid var(--line); }
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12px; }
+  /* the column titles stay visible (position: sticky) while the rows scroll underneath */
+  thead th { position: sticky; top: 0; background: var(--panel); text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--line);
+             color: var(--muted); font-family: system-ui, sans-serif; font-weight: 600; z-index: 1; }
+  tbody td { padding: 2px 10px; white-space: nowrap; }
+  tbody tr { cursor: default; }
+  /* row colour by protocol; the script sets the row's class to tcp, udp or other */
+  tbody tr.tcp { background: var(--tcp); } tbody tr.udp { background: var(--udp); } tbody tr.other { background: var(--other); }
+  /* placeholder rows (ARP, IPv6, ...): frames the tool does not decode, shown dimmed and italic so they read as "present but not analyzed" */
+  tbody tr.skipped { background: transparent; color: var(--muted); font-style: italic; }
+  tbody tr:hover { filter: brightness(.97); }
+  tbody tr.sel { background: var(--sel); }
+  td.num, th.num { text-align: right; }
+  #empty { padding: 28px; color: var(--muted); text-align: center; }
+  /* details pane: headers on the left, payload on the right; on a narrow window they stack (media query below) */
+  #detail { flex: 1 1 45%; min-height: 120px; overflow: auto; display: grid; grid-template-columns: minmax(320px, 1fr) minmax(320px, 1fr); gap: 0; }
+  @media (max-width: 800px) { #detail { grid-template-columns: 1fr; } }
+  .pane { padding: 10px 14px; overflow: auto; min-width: 0; }
+  .pane + .pane { border-left: 1px solid var(--line); }
+  @media (max-width: 800px) { .pane + .pane { border-left: 0; border-top: 1px solid var(--line); } }
+  .pane h2 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .pane h2:not(:first-child) { margin-top: 14px; }
+  /* header fields are a definition list (dt = label, dd = value) laid out as two aligned columns */
+  dl { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 1px 14px; }
+  dt { color: var(--muted); } dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+  pre { margin: 0; font-family: var(--mono); font-size: 12px; white-space: pre; overflow: auto; }
+  #placeholder { color: var(--muted); padding: 20px 14px; }
+  /* status bar */
+  footer { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; padding: 6px 14px; background: var(--panel);
+           border-top: 1px solid var(--line); color: var(--muted); }
+  footer label { display: flex; gap: 5px; align-items: center; }
+  #err { color: var(--danger); }
+  .grow { flex: 1; }
+</style>
+</head>
+<body>
+<!-- toolbar: pick a live interface and press Start, or type the path of a saved capture and press Open -->
+<header>
+  <h1>Mini Packet Analyzer</h1>
+  <div class="group">
+    <label for="iface">Live</label>
+    <select id="iface" aria-label="Interface"></select>
+    <button id="startLive" class="primary">Start capture</button>
+  </div>
+  <div class="group">
+    <label for="file">or file</label>
+    <input id="file" type="text" size="30" placeholder="/path/to/capture.pcap" spellcheck="false">
+    <button id="openFile">Open</button>
+  </div>
+  <div class="group"><button id="stop" disabled>Stop</button></div>
+</header>
+
+<!-- filter bar: same filter language as the command line; an error message appears on the right when it is invalid -->
+<div id="filterbar">
+  <label for="filter" class="group" style="color:var(--muted)">Filter</label>
+  <input id="filter" type="text" placeholder="e.g.  tcp and port 443   |   udp and dst-ip 8.8.8.8   |   src-ip 10.0.0.0/24" spellcheck="false" autocomplete="off">
+  <button id="clearFilter">Clear</button>
+  <!-- hides the dimmed placeholder rows for frames that are not IPv4 (ARP, IPv6, ...) -->
+  <label style="display:flex;gap:5px;align-items:center;color:var(--muted);white-space:nowrap"><input type="checkbox" id="ipv4only"> IPv4 only</label>
+  <span id="filtermsg" role="status"></span>
+</div>
+
+<main>
+  <!-- packet list: rows are added by the script into <tbody id="rows"> -->
+  <div id="tablewrap">
+    <table id="packets" aria-label="Captured packets">
+      <thead><tr>
+        <th class="num">No.</th><th>Time</th><th>Source</th><th>Destination</th><th>Proto</th>
+        <th class="num">SPort</th><th class="num">DPort</th><th class="num">Length</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div id="empty">Choose an interface and press <b>Start capture</b>, or open a saved .pcap / .pcapng file.</div>
+  </div>
+  <!-- details of the selected packet: headers on the left, payload (hex + text) on the right -->
+  <div id="detail">
+    <div class="pane" id="headers"><div id="placeholder">Select a packet to see its headers and payload. Use the up/down arrow keys to move between packets.</div></div>
+    <div class="pane" id="payload"></div>
+  </div>
+</main>
+
+<!-- status bar: what is running, packet counts, errors, and the auto-scroll switch -->
+<footer>
+  <span id="status">Idle</span>
+  <span id="counts"></span>
+  <span id="err"></span>
+  <span class="grow"></span>
+  <label><input type="checkbox" id="follow" checked> Auto-scroll</label>
+</footer>
+
+<script>
+"use strict";
+// Everything from the network is inserted with textContent, never as HTML, so a packet can never inject markup.
+// (A payload containing "<script>" is shown as those literal characters, not executed.)
+
+// the server put a random token in this page's URL (?t=...); every API request must send it back
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const MAX_ROWS = 20000;                       // keep the page responsive on very long captures
+
+const $ = (id) => document.getElementById(id);     // short helper: $("rows") instead of document.getElementById("rows")
+const rows = $("rows");
+// page state:
+//   cursor      how far into the server's packet list we have already fetched
+//   gen         "generation": bumped whenever the filter or source changes, so late answers to old requests can be ignored
+//   selected    the highlighted <tr> and its packet number
+//   shown       rows currently displayed;  dropped = oldest rows removed once MAX_ROWS is exceeded
+let cursor = 0, gen = 0, selected = null, selectedNo = null, shown = 0, dropped = 0;
+let pollTimer = null, busy = false;           // busy: a request is in flight, so skip the next timer tick
+
+async function api(path, opts = {}) {
+  // call the server's JSON API, always sending the token; throw an Error carrying the server's message on failure
+  const res = await fetch(path, { ...opts, headers: { "X-Token": TOKEN, "Content-Type": "application/json" } });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function el(tag, text, cls) {
+  // create an element safely: `text` goes in through textContent, which can never be interpreted as HTML
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+// ── packet list ──
+function addRow(p) {
+  // build one table row from a packet summary sent by the server
+  const tr = document.createElement("tr");
+  // picks the row colour; frames the tool does not analyze (analyzed === false) get the dimmed "skipped" style
+  tr.className = !p.analyzed ? "skipped" : p.protocol === "TCP" ? "tcp" : p.protocol === "UDP" ? "udp" : "other";
+  tr.dataset.no = p.number;                    // remember the packet number on the row, for the click handler
+  // each cell is [text, optional CSS class]; "num" right-aligns numeric columns; ?? "-" shows a dash for "no port"
+  // (placeholder rows have no addresses either, hence the dashes in the Source and Destination columns too)
+  const cells = [[p.number, "num"], [p.time], [p.src ?? "-"], [p.dst ?? "-"], [p.protocol],
+                 [p.src_port ?? "-", "num"], [p.dst_port ?? "-", "num"], [p.length, "num"]];
+  for (const [text, cls] of cells) tr.appendChild(el("td", String(text), cls));
+  return tr;
+}
+
+function appendPackets(list, live) {
+  // add a batch of new rows at the bottom. `live` is true while a capture is running.
+  if (!list.length) return;
+  // a DocumentFragment collects the rows off-screen and inserts them in one go (much faster than one by one)
+  const frag = document.createDocumentFragment();
+  for (const p of list) frag.appendChild(addRow(p));
+  rows.appendChild(frag);
+  shown += list.length;
+  while (rows.childElementCount > MAX_ROWS) { rows.firstElementChild.remove(); dropped++; }   // cap the table size
+  $("empty").hidden = true;                    // hide the "choose an interface" hint once there is something to show
+  if (live && $("follow").checked) $("tablewrap").scrollTop = $("tablewrap").scrollHeight;   // follow new packets only while capturing
+}
+
+function clearList() {
+  // reset the page for a new source or filter: empty table, cursor back to 0, nothing selected
+  rows.textContent = "";
+  cursor = 0; shown = 0; dropped = 0; selected = null; selectedNo = null; gen++;    // gen++ invalidates in-flight requests
+  $("headers").textContent = ""; $("payload").textContent = "";
+  $("headers").appendChild(el("div", "Select a packet to see its headers and payload. Use the up/down arrow keys to move between packets.", ""));
+  $("headers").firstChild.id = "placeholder";
+}
+
+// one listener on the table body handles clicks on every row (event delegation); closest("tr") finds the row clicked
+rows.addEventListener("click", (e) => { const tr = e.target.closest("tr"); if (tr) select(tr); });
+
+// up/down arrow keys move the selection (ignored while typing in the filter box or choosing an interface)
+document.addEventListener("keydown", (e) => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();                          // stop the arrow key from also scrolling the page
+  const next = selected ? (e.key === "ArrowDown" ? selected.nextElementSibling : selected.previousElementSibling) : rows.firstElementChild;
+  if (next) { select(next); next.scrollIntoView({ block: "nearest" }); }
+});
+
+async function select(tr) {
+  // highlight a row and load that packet's details from the server
+  if (selected) selected.classList.remove("sel");
+  selected = tr; selectedNo = tr.dataset.no;
+  tr.classList.add("sel");
+  const my = selectedNo;
+  try {
+    const d = await api(`/api/packet/${my}?max=1024`);        // max = how many payload bytes the server should send
+    // if the user clicked another row while this request was in flight, ignore the stale answer
+    if (selectedNo === my) showDetail(d);
+  } catch (err) { setError(err.message); }
+}
+
+// ── detail view ──
+function section(parent, title, fields) {
+  // a heading plus a two-column list of "label  value" pairs (<dl> with <dt> label and <dd> value)
+  parent.appendChild(el("h2", title));
+  const dl = document.createElement("dl");
+  for (const [label, value] of fields) { dl.appendChild(el("dt", label)); dl.appendChild(el("dd", value)); }
+  parent.appendChild(dl);
+}
+
+function showDetail(d) {
+  // fill the details pane from the server's detail object (same structure as Packet.detail() in api.py)
+  const h = $("headers"), pl = $("payload");
+  h.textContent = ""; pl.textContent = "";
+  section(h, "Packet", [["Number", String(d.packet.number)], ["Time", d.packet.time],
+                        ["Packet length", `${d.packet.length} bytes (captured ${d.packet.captured})`]]);
+  if (d.note) { h.appendChild(el("h2", "Note")); h.appendChild(el("div", d.note)); }   // placeholder frame: explain it
+  else section(h, "IP header", d.ip);
+  if (d.transport) section(h, `${d.transport.name} header`, d.transport.fields);    // absent for ICMP etc.
+  // "Payload" for a decoded packet, "Frame bytes" for a placeholder (where the whole raw frame is shown)
+  pl.appendChild(el("h2", `${d.payload_label} (${d.payload.length} bytes)`));
+  // no application data: say "(empty)" instead of showing a blank box; otherwise a monospaced hex dump
+  pl.appendChild(d.payload.length === 0 ? el("div", "(empty)") : el("pre", d.payload.hex_lines.join("\n")));
+}
+
+// ── talking to the server ──
+function setError(msg) { $("err").textContent = msg || ""; }
+
+function setStatus(s) {
+  // update the status bar from the server's status object
+  $("stop").disabled = !s.running;                              // Stop only makes sense while capturing
+  $("status").textContent = !s.active ? "Idle" : (s.running ? "Capturing - " : "Finished - ") + s.source;
+  // counts: all frames and how many of them are IPv4; add how many rows are showing when a filter or "IPv4 only" hides some
+  $("counts").textContent = s.active ? `${s.frames} frames, ${s.ipv4} IPv4` +
+    (shown !== s.frames ? ` | ${shown} shown` : "") + (dropped ? ` | oldest ${dropped} rows hidden` : "") : "";
+  if (s.error) setError("Capture error: " + s.error);
+}
+
+async function poll() {
+  // runs every 500 ms: ask the server for packets after `cursor` that match the filter, and append them
+  if (busy) return;                            // never let two requests overlap
+  busy = true;
+  const myGen = gen, filter = $("filter").value.trim();
+  try {
+    const only = $("ipv4only").checked ? 1 : 0;      // 1 = ask the server to leave out the placeholder rows
+    const r = await api(`/api/packets?cursor=${cursor}&filter=${encodeURIComponent(filter)}&ipv4only=${only}`);
+    if (myGen !== gen) return;               // the filter or source changed while we waited: drop this answer
+    $("filter").classList.remove("bad"); $("filtermsg").textContent = "";     // the filter was accepted: clear any error
+    cursor = r.cursor;
+    appendPackets(r.packets, r.status.running);
+    setStatus(r.status);
+  } catch (err) {
+    if (myGen !== gen) return;
+    // a message that looks like a filter problem (it came from PacketFilter.parse) goes next to the filter box;
+    // anything else (e.g. the server stopped) goes to the status bar
+    if (/filter|unknown|bad|needs|given twice|cannot be/i.test(err.message)) {
+      $("filter").classList.add("bad"); $("filtermsg").textContent = err.message;
+    } else setError(err.message);
+  } finally { busy = false; }
+}
+
+async function start(body) {
+  // start a capture on the server (live interface or file), then reset the page and fetch right away
+  setError("");
+  try {
+    await api("/api/start", { method: "POST", body: JSON.stringify(body) });
+    clearList();
+    $("empty").hidden = true;
+    poll();
+  } catch (err) { setError(err.message); }
+}
+
+// toolbar buttons
+$("startLive").onclick = () => { if ($("iface").value) start({ iface: $("iface").value }); };
+$("openFile").onclick = () => { const f = $("file").value.trim(); if (f) start({ file: f }); };
+$("file").addEventListener("keydown", (e) => { if (e.key === "Enter") $("openFile").click(); });    // Enter = Open
+$("stop").onclick = async () => { try { setStatus(await api("/api/stop", { method: "POST", body: "{}" })); } catch (err) { setError(err.message); } };
+
+// filter box: wait 350 ms after the last keystroke before re-querying ("debounce"), so typing does not fire a request per letter
+let filterTimer = null;
+function applyFilter() { clearList(); poll(); }
+$("filter").addEventListener("input", () => { clearTimeout(filterTimer); filterTimer = setTimeout(applyFilter, 350); });
+$("clearFilter").onclick = () => { $("filter").value = ""; applyFilter(); };
+$("ipv4only").onchange = applyFilter;                // toggling the checkbox reloads the list from the start
+
+async function init() {
+  // runs once when the page loads: fill the interface dropdown, show the current status, start polling
+  if (!TOKEN) { setError("No access token in the URL - open the link printed by gui.py."); return; }
+  try {
+    const ifaces = await api("/api/interfaces");
+    // most people want their real network connection first: en0 / eth0 / wlan0 style names, then others, loopback last
+    // (rank: lower sorts earlier; interfaces that are down get +10 so they sink to the bottom)
+    const rank = (i) => (i.up ? 0 : 10) + (/^(en0|eth0|wlan0)$/.test(i.name) ? 0 : /^(en|eth|wl|eno|ens)/.test(i.name) ? 1 : i.loopback ? 3 : 2);
+    ifaces.sort((a, b) => rank(a) - rank(b));
+    for (const i of ifaces) {
+      const o = el("option", i.name + (i.loopback ? " (loopback)" : "") + (i.up ? "" : " - down") + (i.description ? " - " + i.description : ""));
+      o.value = i.name; $("iface").appendChild(o);
+    }
+    const s = await api("/api/status");
+    setStatus(s);
+    if (s.active) $("empty").hidden = true;       // a capture was already started from the command line
+  } catch (err) { setError(err.message); }
+  pollTimer = setInterval(poll, 500);              // from now on, check for new packets twice a second
+}
+init();
+</script>
+</body>
+</html>
